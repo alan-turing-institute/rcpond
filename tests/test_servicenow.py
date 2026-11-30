@@ -627,9 +627,10 @@ _WATCHER_B_EMAIL = "second.watcher@example.com"
 class _FakeResponse:
     """Just enough of a `requests.Response` for the ServiceNow client."""
 
-    def __init__(self, payload: dict, error: Exception | None = None) -> None:
+    def __init__(self, payload: dict, error: Exception | None = None, status_code: int = 200) -> None:
         self._payload = payload
         self._error = error
+        self.status_code = status_code
 
     def raise_for_status(self) -> None:
         if self._error is not None:
@@ -655,16 +656,42 @@ class _FakeWatchListSession:
     loses a watcher and the assertion genuinely fails.
     """
 
-    def __init__(self, sys_ids: list[str], *, resolves: dict[str, str] | None = None, display: str = "") -> None:
+    def __init__(
+        self,
+        sys_ids: list[str],
+        *,
+        resolves: dict[str, str] | None = None,
+        display: str = "",
+        emails: dict[str, str] | None = None,
+        sys_user_status: int = 200,
+    ) -> None:
         self.value = ",".join(sys_ids)
         self.display = display
         ## Identifiers ServiceNow would recognise, mapped to the sys_id they resolve to.
         ## Anything not in here (and not already a known sys_id) is dropped on write.
         self.resolves = {_WATCHER_A: _WATCHER_A, _WATCHER_B: _WATCHER_B, **(resolves or {})}
+        ## What `GET /sys_user/{sys_id}` returns. Separate from `resolves` on purpose: the
+        ## gateway exposes these two directions independently, and the whole point of the
+        ## disambiguation is that only this one is a lookup RCPond can perform itself.
+        self.emails = emails or {}
+        ## 404 here models the gateway withholding `sys_user` on an instance, which is the
+        ## case the code has to degrade through rather than crash on.
+        self.sys_user_status = sys_user_status
         self.patches: list[dict] = []
+        self.sys_user_gets: list[str] = []
+
         self.patch_error: Exception | None = None
 
-    def get(self, *_args, **_kwargs) -> _FakeResponse:
+    def get(self, url: str = "", **_kwargs) -> _FakeResponse:
+        if "/sys_user/" in url:
+            sys_id = url.rsplit("/", 1)[-1]
+            self.sys_user_gets.append(sys_id)
+            if self.sys_user_status != 200:
+                return _FakeResponse({}, status_code=self.sys_user_status)
+            record = {"sys_id": sys_id, "name": ""}
+            if sys_id in self.emails:
+                record["email"] = self.emails[sys_id]
+            return _FakeResponse({"result": record})
         return _FakeResponse({"result": {"watch_list": {"value": self.value, "display_value": self.display}}})
 
     def _store(self, submitted: str) -> None:
@@ -672,8 +699,11 @@ class _FakeWatchListSession:
         self.value = ",".join(dict.fromkeys(kept))
 
     def patch(self, *_args, **kwargs) -> _FakeResponse:
+        ## Every PATCH is recorded in order, including the `comments` write, because the
+        ## ordering between the two is itself the thing `notify_with_comment` must get
+        ## right: a watcher added after the comment is notified of nothing.
         self.patches.append(kwargs["json"])
-        if self.patch_error is None:
+        if self.patch_error is None and "watch_list" in kwargs["json"]:
             self._store(kwargs["json"]["watch_list"])
         return _FakeResponse({"result": {}}, error=self.patch_error)
 
@@ -781,6 +811,114 @@ def test_add_watcher_raises_when_the_identifier_is_not_recognised(sn_instance, t
     assert fake.value == _WATCHER_A
 
 
+## ── add_watcher: telling "already watching" from "not recognised" ───────────
+
+## Both leave the stored list unchanged after an *email* write, because ServiceNow resolves
+## the address itself and dedupes. The two are distinguished by resolving each sys_id
+## already on the list back to an address — `GET /sys_user/{sys_id}`, the one direction the
+## APIM gateway serves (the collection search is 404). See planning/post-comments.md.
+
+
+def test_add_watcher_accepts_an_email_for_someone_already_watching(sn_instance, ticket):
+    """The case that used to raise: an address belonging to an existing watcher.
+
+    Nothing is stored because ServiceNow resolves the address to a sys_id already on the
+    list. That is success — the intended recipient *will* be notified — and treating it as
+    failure made `add_watcher` unusable for the common "add a watcher, comment repeatedly"
+    pattern, since the second call always failed.
+    """
+    fake = _FakeWatchListSession(
+        [_WATCHER_B],
+        resolves={_WATCHER_B_EMAIL: _WATCHER_B},
+        emails={_WATCHER_B: _WATCHER_B_EMAIL},
+    )
+    sn_instance.session = fake
+
+    result = sn_instance.add_watcher(ticket, _WATCHER_B_EMAIL)
+
+    assert [w["value"] for w in result] == [_WATCHER_B]
+
+
+def test_add_watcher_matches_an_address_regardless_of_case(sn_instance, ticket):
+    """Addresses are case-insensitive, and the two sides come from different systems.
+
+    The caller's address is typed by a human or lifted from a ticket field; the stored one
+    comes from `sys_user`. Comparing them literally would make the disambiguation fail on a
+    capitalised address and fall through to a misleading "not recognised".
+    """
+    fake = _FakeWatchListSession(
+        [_WATCHER_B],
+        resolves={_WATCHER_B_EMAIL.upper(): _WATCHER_B},
+        emails={_WATCHER_B: _WATCHER_B_EMAIL},
+    )
+    sn_instance.session = fake
+
+    assert [w["value"] for w in sn_instance.add_watcher(ticket, _WATCHER_B_EMAIL.upper())] == [_WATCHER_B]
+
+
+def test_add_watcher_error_names_the_single_cause_when_the_list_was_checked(sn_instance, ticket):
+    """With every watcher resolved and none matching, "not recognised" is now a fact.
+
+    The old message had to offer both causes. Once the list has been checked the remaining
+    explanation is the only one, and the message should say so rather than hedge — an error
+    that lists two possibilities invites the reader to assume the harmless one.
+    """
+    fake = _FakeWatchListSession([_WATCHER_B], emails={_WATCHER_B: _WATCHER_B_EMAIL})
+    sn_instance.session = fake
+
+    with pytest.raises(RuntimeError, match="does not recognise") as excinfo:
+        sn_instance.add_watcher(ticket, "nobody@example.com")
+
+    assert "already watching" not in str(excinfo.value)
+    assert fake.value == _WATCHER_B
+
+
+def test_add_watcher_keeps_the_ambiguity_when_the_lookup_is_unavailable(sn_instance, ticket):
+    """A gateway that withholds `sys_user` degrades to the previous behaviour, and says so.
+
+    ACLs are per-instance, so this route working on Dev proves nothing about production.
+    When the list cannot be checked the honest answer is still "one of these two things",
+    and the message must not claim the certainty the test above asserts.
+    """
+    fake = _FakeWatchListSession([_WATCHER_B], sys_user_status=404)
+    sn_instance.session = fake
+
+    with pytest.raises(RuntimeError, match="already watching") as excinfo:
+        sn_instance.add_watcher(ticket, "nobody@example.com")
+
+    assert "could not be checked" in str(excinfo.value)
+    assert fake.value == _WATCHER_B
+
+
+def test_add_watcher_does_not_look_up_anyone_on_the_happy_path(sn_instance, ticket):
+    """The lookups cost one request per existing watcher, so they run only when needed.
+
+    Deferring them to the failure branch keeps the normal case — adding someone who is not
+    yet watching — at exactly the cost it had before, while still buying the certainty.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A], resolves={_WATCHER_B_EMAIL: _WATCHER_B})
+    sn_instance.session = fake
+
+    sn_instance.add_watcher(ticket, _WATCHER_B_EMAIL)
+
+    assert fake.sys_user_gets == []
+
+
+def test_add_watcher_does_not_look_up_anyone_for_a_sys_id(sn_instance, ticket):
+    """A sys_id needs no lookup: it is compared against the stored list directly.
+
+    An unrecognised *sys_id* is therefore already unambiguous, so spending requests to
+    resolve the list would buy nothing.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A], emails={_WATCHER_A: "first.watcher@example.com"})
+    sn_instance.session = fake
+
+    with pytest.raises(RuntimeError, match="does not recognise"):
+        sn_instance.add_watcher(ticket, "c" * 31 + "3")
+
+    assert fake.sys_user_gets == []
+
+
 def test_add_watcher_raises_if_an_existing_watcher_was_lost(sn_instance, ticket):
     """A write that silently drops someone is caught by the re-read, not assumed away."""
     fake = _LosesExistingWatchersSession([_WATCHER_A])
@@ -848,6 +986,145 @@ def test_add_watcher_is_not_gated_by_the_comment_toggle(sn_instance, ticket):
         sn_instance.add_watcher(ticket, _WATCHER_B)
 
     assert fake.value == _WATCHER_B
+
+
+## ── notify_with_comment ─────────────────────────────────────────────────────
+
+## The helper exists for one reason: the two writes it makes are order-dependent and the
+## ordering is not self-evident from either method's name. Every test below is about the
+## sequence or about what happens when one half fails, rather than about the writes
+## themselves, which the sections above already cover.
+
+
+def _watch_list_patches(fake: _FakeWatchListSession) -> list[dict]:
+    return [p for p in fake.patches if "watch_list" in p]
+
+
+def _comment_patches(fake: _FakeWatchListSession) -> list[dict]:
+    return [p for p in fake.patches if "comments" in p]
+
+
+def test_notify_with_comment_adds_the_watcher_before_posting(sn_instance, ticket):
+    """The ordering constraint, asserted directly.
+
+    ServiceNow notifies the watch list as it stands *when the comment is posted*. A watcher
+    added afterwards is notified of nothing, and nothing about the resulting ticket looks
+    wrong — the watcher is there, the comment is there, and no mail was ever sent. That is
+    unfalsifiable after the fact, so it is pinned here.
+    """
+    fake = _FakeWatchListSession([])
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "t", notify=_WATCHER_B)
+
+    ## Each PATCH reduced to the field it wrote, in the order the calls were made. The
+    ## values are dropped deliberately: what matters here is which write came first.
+    assert [list(p) for p in fake.patches] == [["watch_list"], ["comments"]]
+    assert fake.value == _WATCHER_B
+
+
+def test_notify_with_comment_checks_the_gate_before_touching_the_watch_list(sn_instance, ticket):
+    """A shut gate must leave the ticket completely unmodified.
+
+    `add_watcher` is deliberately not gated, so the naive ordering — add, then comment —
+    mutates the watch list and *then* discovers it is not allowed to comment. The ticket is
+    left with a watcher nobody asked for, who is then mailed the next time a human comments
+    on it. Checking the gate first is what makes the helper abort cleanly.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    with (
+        patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", False),
+        pytest.raises(RuntimeError, match="ALLOW_COMMENTS_ON_SN_TICKETS"),
+    ):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "t", notify=_WATCHER_B)
+
+    assert fake.patches == []
+    assert fake.value == _WATCHER_A
+
+
+def test_notify_with_comment_does_not_post_if_the_watcher_cannot_be_added(sn_instance, ticket):
+    """Failing to add the watcher must stop the comment, not merely be logged.
+
+    The comment is the irreversible half: a journal entry cannot be withdrawn. If the point
+    of the comment was to notify someone and that someone is not on the list, posting
+    anyway produces a permanent, customer-visible message that quietly did not do its job.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    with (
+        patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True),
+        pytest.raises(RuntimeError, match="nobody@example.com"),
+    ):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "t", notify="nobody@example.com")
+
+    assert _comment_patches(fake) == []
+    assert fake.value == _WATCHER_A
+
+
+def test_notify_with_comment_posts_with_no_watcher_when_none_is_named(sn_instance, ticket):
+    """`notify=None` is a plain comment: the requester is notified, nobody is added."""
+    fake = _FakeWatchListSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "t")
+
+    assert _watch_list_patches(fake) == []
+    assert len(_comment_patches(fake)) == 1
+    assert fake.value == _WATCHER_A
+
+
+def test_notify_with_comment_accepts_several_watchers(sn_instance, ticket):
+    """All named watchers are on the list before the single comment goes out."""
+    fake = _FakeWatchListSession([], resolves={_WATCHER_B_EMAIL: _WATCHER_B})
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True):
+        sn_instance.notify_with_comment(
+            ticket, "Your request is in progress.", "t", notify=[_WATCHER_A, _WATCHER_B_EMAIL]
+        )
+
+    assert fake.value.split(",") == [_WATCHER_A, _WATCHER_B]
+    assert len(_comment_patches(fake)) == 1
+    ## The comment is last: both watchers were in place before anyone was mailed.
+    assert "comments" in fake.patches[-1]
+
+
+def test_notify_with_comment_proceeds_when_the_watcher_is_already_watching(sn_instance, ticket):
+    """Someone already on the list is not an error — the comment still goes out.
+
+    `add_watcher` short-circuits on a sys_id it can already see, writing nothing. The helper
+    must read that as success, or a second notification to the same person would fail.
+    """
+    fake = _FakeWatchListSession([_WATCHER_B])
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "t", notify=_WATCHER_B)
+
+    assert _watch_list_patches(fake) == []
+    assert len(_comment_patches(fake)) == 1
+
+
+def test_notify_with_comment_carries_the_rcpond_prefix(sn_instance, ticket):
+    """It routes through `post_comment`, so the comment is still recognisable as RCPond's.
+
+    Guards against the helper growing its own PATCH and bypassing both the prefix and the
+    gate that `post_comment` applies.
+    """
+    fake = _FakeWatchListSession([])
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "github_onboarding")
+
+    posted = _comment_patches(fake)[0]["comments"]
+    assert "github_onboarding" in posted
+    assert posted.endswith("Your request is in progress.")
 
 
 ## ── is_rcpond_processed / is_rcpond_most_recent_process ─────────────────────

@@ -100,7 +100,8 @@ assumed from the above.
 too. The justification is that the text is template-rendered and deterministic: there is no
 LLM-composed content to review at the point of sending, so a confirmation step would be
 approving a string that was already fixed when the template was written. The safeguards are
-placed elsewhere — a config toggle, and a supervised first production run (see Sequencing).
+placed elsewhere — a module-level toggle, and a supervised first production run (see
+Sequencing).
 
 #### Notifying someone other than the requester — settled 2026-11-25
 
@@ -219,7 +220,7 @@ NOT-WRITABLE, `assigned_to` WRITABLE), so the verdicts are trustworthy.
 | Can it be written with a `sys_user` sys_id? | **WRITABLE**, both instances |
 | Can it be written with a bare email address? | **WRITABLE**, both instances — ServiceNow resolves the address to the right user server-side |
 | `GET /sys_user` (collection) | **HTTP 404** — no search by name or email |
-| `GET /sys_user/{sys_id}` (single record) | HTTP 200 — resolves the *wrong* direction |
+| `GET /sys_user/{sys_id}` (single record) | HTTP 200 — resolves the *wrong* direction for this question, but see below |
 | Dot-walk `?sysparm_query=assigned_to.email=<addr>` on the app table | **HTTP 200**, returns the sys_id |
 
 **The feature is unblocked and needs nothing from the API owner.** Write the email address
@@ -245,6 +246,40 @@ a reference field on any ticket. Worth recording, not worth building now.
 
 **Not retested, and not in doubt:** that a watcher receives mail when a comment is posted.
 The manual production test of 2026-11-25 established it.
+
+#### The "wrong direction" lookup turned out to be the right one — 2026-11-27
+
+Constraint 2 above left `add_watcher` unable to distinguish an address ServiceNow does not
+recognise from one belonging to somebody already watching. Both store nothing, so both
+raised.
+
+The single-record endpoint resolves that, once the question is turned around. Rather than
+resolving the *caller's address* to a sys_id — which needs the 404'd collection search —
+resolve each sys_id *already on the watch list* back to an address and compare. The
+candidate set is the handful of people on one ticket, not every user in the instance, so
+`GET /sys_user/{sys_id}` is sufficient.
+
+Verified on both instances with `scripts/probe_sys_user_email.py` (read-only): HTTP 200,
+and `email` is among the fields returned. Worth checking rather than assuming — a 200 only
+proved the table was reachable, and the gateway restricts columns as well as tables.
+
+Two incidental findings from that run:
+
+- The gateway **ignores `sysparm_fields`** on `sys_user` and returns a fixed set:
+  `active, email, first_name, last_name, manager, name, sys_id, user_name`.
+- Dev and production returned the **same sys_ids for the same people**, so Dev is evidently
+  a clone. Identifiers are therefore not reliably instance-specific — which is an argument
+  for being careful with test fixtures rather than a convenience, since a Dev identifier
+  may work on production and reach a real person who never agreed to it.
+
+Implemented in `add_watcher` in the *failure* branch only: the lookups cost one request per
+existing watcher, and on the common path — adding somebody not yet watching — the question
+never arises. Where the lookup is unavailable the old behaviour stands, and the error says
+the list could not be checked rather than claiming a certainty it does not have.
+
+This also makes `remove_watcher` by address possible. Deliberately not done: removing the
+wrong person silently stops them being notified, which is a worse failure than the stray
+email that adding the wrong person causes.
 
 ### PR 1b — watch-list plumbing, with no callers
 
@@ -319,18 +354,69 @@ Constraints on it:
 
 - **The first production comment must be a single manual invocation**, not a tool run. The
   first email to a researcher should be deliberate and watched. This is also the run that
-  confirms who actually receives mail.
-- **Put `post_comment()` behind a config toggle.** Done — `ALLOW_COMMENTS_ON_SN_TICKETS` in
-  `servicenow.py`, which `post_comment()` raises on when False. Note that nothing *enforces*
-  that a caller checks the flag first: a tool that forgets will crash rather than degrade.
-  Tools that want to degrade gracefully (posting a work note instead, say) must read the flag
-  and decide before calling.
+  confirms who actually receives mail. `scripts/send_production_comment.py` is that
+  invocation: it calls `notify_with_comment()` once against RES0001933, pinned by sys_id,
+  dry-run by default and with a typed confirmation before it writes. Unlike the probes it
+  restores nothing, because neither a journal entry nor an email can be withdrawn.
+
+  Three things to establish from that run and record here:
+
+  1. Did the **watcher** receive mail? The 2026-11-25 manual test says yes; this confirms it
+     still holds when RCPond rather than a human writes the comment.
+  2. Did the **requester** receive mail? Assumed throughout this plan and never verified. If
+     not, the "comments notify the requester" premise behind the risk assessment is wrong.
+  3. Did anyone **else** — the assignee, a group, a pre-existing watcher? This is the
+     blast-radius question, and why the target is a one-off record and not a real request.
+- **Put `post_comment()` behind a toggle.** Done — `ALLOW_COMMENTS_ON_SN_TICKETS` in
+  `servicenow.py`, which `post_comment()` and `notify_with_comment()` raise on when False.
+  Note that nothing *enforces* that a caller checks the flag first: a tool that forgets will
+  crash rather than degrade. Tools that want to degrade gracefully (posting a work note
+  instead, say) must read the flag and decide before calling.
+
+  It stays a module-level constant and does **not** move to `Config`. The toggle is a kill
+  switch for the operator team, not a per-deployment setting, and nothing calls
+  `post_comment()` from a code path a user configures. Promoting it would add a config key,
+  validation and docs for a value that is expected to be True from here on. Revisit only if
+  someone actually needs it set differently between instances.
 - **Adding a watcher needs its own wrapper, and it must read–modify–write.** See Spike attempt
   2, constraint 1. This is the one place in the feature where the obvious implementation is
   silently destructive, so it wants a test that starts from a non-empty watch list — an empty
   one cannot tell appending from overwriting.
 - **Watch list before comment.** The notification fires on the comment; a watcher added
-  afterwards gets nothing.
+  afterwards gets nothing. **Done** — `ServiceNow.notify_with_comment()` now owns this
+  ordering so that no caller has to remember it. See below.
+
+#### `notify_with_comment()` — done 2026-11-27
+
+The ordering constraint above was written as a rule for callers to follow, which is the
+weakest possible form for it: breaking it produces a ticket that looks entirely correct —
+watcher present, comment present — and the only evidence of the failure is an email that
+was never sent. There is nothing to notice afterwards and nothing to assert in a test of
+the result.
+
+So it is now a method rather than a rule. `notify_with_comment(tkt, comment, tool_name,
+notify=...)` adds the watchers, then posts the comment.
+
+Two things it does that the obvious composition does not:
+
+- **It checks the comment gate before the first write.** `add_watcher` is deliberately not
+  behind `ALLOW_COMMENTS_ON_SN_TICKETS`, so "add, then comment" mutates the watch list and
+  *then* discovers it is not allowed to comment. That leaves a watcher nobody asked for on
+  the ticket, who is duly emailed the next time a human comments on it — a side effect of a
+  refused operation, landing on a real person, at an unpredictable later moment.
+- **It does not post the comment if a watcher could not be added.** A journal entry is
+  permanent and customer-visible. Posting one whose entire purpose was to notify someone,
+  having established that the someone is not on the list, is strictly worse than not
+  posting it.
+
+Not atomic across several watchers: a later failure leaves earlier additions in place.
+Documented rather than solved, since `add_watcher` is idempotent for a sys_id and a retry
+is therefore safe.
+
+`HtmlServiceNow` needs its own no-op override — it cannot inherit this one, because the
+gate check now happens in the method itself rather than in the `post_comment` it delegates
+to, so an inherited version would raise on a read-only backend the moment comments were
+disabled. Same trap as `post_comment`, one level up; there is a test for it.
 
 ### Then `set-ticket-state`
 

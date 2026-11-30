@@ -11,8 +11,8 @@ Public API
   ``get_tickets()``, ``get_ticket()``, ``get_full_ticket()``, ``get_work_notes()``,
   ``get_comments()``.
 - ``get_watchers()`` returns an empty list — ``watch_list`` is not in the HTML export.
-- Write methods (``post_note()``, ``post_comment()``, ``assign_to()``, ``add_watcher()``,
-  ``remove_watcher()``) are no-ops.
+- Write methods (``post_note()``, ``post_comment()``, ``notify_with_comment()``,
+  ``assign_to()``, ``add_watcher()``, ``remove_watcher()``) are no-ops.
 - ``get_assignee()`` returns an empty assignee dict — assignment state is not
   stored in the HTML export.
 
@@ -252,6 +252,22 @@ class HtmlServiceNow(ServiceNow):
         Deliberately does *not* honour `ALLOW_COMMENTS_ON_SN_TICKETS`. That flag exists to
         stop text reaching a researcher; this backend writes to nothing at all, so there is
         nothing to gate and no reason to make a read-only run fail.
+        """
+
+    def notify_with_comment(
+        self,
+        _tkt: Ticket,
+        comment: str = "",
+        tool_name: str = "",
+        notify: str | list[str] | None = None,
+    ) -> None:
+        """No-op — HTML source is read-only.
+
+        Cannot be inherited. The base implementation checks
+        `ALLOW_COMMENTS_ON_SN_TICKETS` *itself*, before delegating, so inheriting it would
+        make a read-only run start raising as soon as comments were disabled — for a
+        backend that writes to nothing at all. Same reasoning as `post_comment`, one level
+        up.
         """
 
     def add_watcher(self, _tkt: Ticket, _identifier: str = "") -> list[dict[str, str]]:
