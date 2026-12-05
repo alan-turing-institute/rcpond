@@ -3,18 +3,29 @@
 Provides a class, `ServiceNow`, which wraps the ServiceNow
 API. The only methods are:
 
-- `ServiceNow.get_tickets()`: Get a list of tickets filtered by ``TicketState``;
+- `ServiceNow.get_tickets()`: Get a list of tickets filtered by ``TicketStateFilter``;
 - `ServiceNow.get_ticket()`: Get a single ticket by its ticket number (e.g. ``”RES0001234”``);
 - `ServiceNow.get_full_ticket()`: Get full details of a ticket;
 - `ServiceNow.find_related_tickets()`: Find tickets related to a given ticket via field-matching heuristics;
 - `assign_to()` Assigns a ticket to the named user;
 - `get_work_notes()` List the work notes for a specific ticket;
 - `post_note()` Post a “work note” to a ticket;
-- `get_comments()` List the additional comments for a specific ticket; and
-- `post_comment()` Post an “additional comment” to a ticket.
+- `get_comments()` List the additional comments for a specific ticket;
+- `post_comment()` Post an “additional comment” to a ticket;
+- `get_watchers()` List the users on a ticket's watch list;
+- `add_watcher()` Add a user to a ticket's watch list;
+- `remove_watcher()` Remove a user from a ticket's watch list; and
+- `notify_with_comment()` Add watchers and then comment, so that they are emailed.
 
 Work notes are internal to the operators; comments are visible to the requester and
 notify them. See `post_comment()` before using it.
+
+Everyone on a ticket's watch list is emailed when a comment is posted, so the watch list
+is how RCPond notifies anyone other than the requester. Tagging a person with ``@name``
+in the comment text does *not* notify them. Prefer `notify_with_comment()` over calling
+`add_watcher()` and `post_comment()` separately: ServiceNow mails the watch list as it
+stands when the comment is written, so the order matters and getting it wrong fails
+silently.
 
 Tickets are returned as instances of a `Ticket` dataclass which
 contains a few, high-level details. The subclass `ComputeAllocationRequestTicket` contains
@@ -384,10 +395,10 @@ def ticket_type_key(ticket: Ticket) -> str | None:
 _CLOSED_TICKET_STATES = frozenset({"Closed", "Resolved", "Cancelled"})
 
 
-class TicketState(Enum):
+class TicketStateFilter(Enum):
     """Controls which tickets get_tickets() returns based on their state.
 
-    >>> sn.get_tickets(state=TicketState.user_focus)
+    >>> sn.get_tickets(state=TicketStateFilter.user_focus)
     """
 
     user_focus = "user_focus"
@@ -411,22 +422,28 @@ class RelatedTicketMatch:
     """Human-readable descriptions of each matching heuristic, e.g. ``('finance_code:TUR-2023-001',)``."""
 
 
-## Backward compatibility alias for pre-rename imports.
+## Backward compatibility aliases for pre-rename imports.
+_DEPRECATED_ALIASES: dict[str, str] = {
+    "FullTicket": "ComputeAllocationRequestTicket",
+    "TicketState": "TicketStateFilter",
+}
+
+
 def __getattr__(name: str):
-    if name == "FullTicket":
+    replacement = _DEPRECATED_ALIASES.get(name)
+    if replacement is not None:
         warnings.warn(
-            "FullTicket is deprecated and will be removed in a future release; "
-            "use ComputeAllocationRequestTicket instead.",
+            f"{name} is deprecated and will be removed in a future release; " f"use {replacement} instead.",
             DeprecationWarning,
             stacklevel=2,
         )
-        return ComputeAllocationRequestTicket
+        return globals()[replacement]
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 
 
 def __dir__() -> list[str]:
-    return sorted(globals().keys() | {"FullTicket"})
+    return sorted(globals().keys() | _DEPRECATED_ALIASES.keys())
 
 
 ## --------------------------------------------------------------------------------
@@ -485,6 +502,51 @@ def _extract_display_value(fld: dict | str) -> str:
 ## tkt: The JSON from the API call (as a dictionary)
 def _extract_ticket_fields(tkt: dict[str, dict | str], fields: set[str]) -> dict:
     return {field: _extract_display_value(tkt.get(field, "")) for field in fields}
+
+
+## A ServiceNow sys_id is 32 lowercase hex characters. Used to tell which kind of
+## identifier a caller passed, which decides whether it can be matched against the stored
+## watch list directly or has to go through ServiceNow.
+_SYS_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _looks_like_a_sys_id(identifier: str) -> bool:
+    """True if `identifier` has the shape of a sys_id rather than an email address."""
+    return bool(_SYS_ID_RE.match(identifier.strip().lower()))
+
+
+def _parse_watch_list(cell: dict[str, str] | str) -> list[dict[str, str]]:
+    """Parse a ``watch_list`` cell into one dict per watcher.
+
+    Parameters
+    ----------
+    cell : dict[str, str] | str
+        The ``watch_list`` value from a ``sysparm_display_value=all`` read, which is a dict
+        of ``value`` and ``display_value``; a bare string is accepted for the simpler read
+        modes and treated as both.
+
+    Returns
+    -------
+    list[dict[str, str]]
+        One ``{"value": sys_id, "display_value": name}`` per watcher, in stored order.
+
+    Notes
+    -----
+    **The sys_ids are authoritative and the names are not.** Both sides arrive as
+    comma-separated strings, but a sys_id is fixed-width hex and can never contain a comma,
+    whereas a display name of the form ``Surname, Forename`` can — and that would split into
+    two entries, shifting every later name onto the wrong sys_id. Silently attaching the
+    wrong person's name to a watcher is worse than showing none, so when the two sides
+    disagree in length the names are dropped rather than guessed at. `GET /sys_user/{sys_id}`
+    can resolve them individually if they are ever needed.
+    """
+    if isinstance(cell, str):
+        cell = {"value": cell, "display_value": cell}
+    values = [v.strip() for v in cell.get("value", "").split(",") if v.strip()]
+    names = [n.strip() for n in cell.get("display_value", "").split(",") if n.strip()]
+    if len(names) != len(values):
+        names = [""] * len(values)
+    return [{"value": v, "display_value": n} for v, n in zip(values, names, strict=True)]
 
 
 def _parse_comment_display_values(input: str) -> list[NoteEntry]:
@@ -673,6 +735,31 @@ def _match_heuristics(source: Ticket, candidate: Ticket) -> list[str]:
 ## Interface to this module
 
 
+## Feature toggle: may RCPond post a customer-visible comment to a ServiceNow ticket?
+## Comments notify the requester, so this is the only thing RCPond writes that reaches
+## someone outside the operator team. `post_comment` raises when this is False rather than
+## doing nothing quietly — a silent no-op is the failure mode that made the unwritable
+## `state` field so expensive to diagnose. Callers that want to degrade gracefully (posting
+## a work note instead, say) should read this flag and decide before calling.
+ALLOW_COMMENTS_ON_SN_TICKETS = True
+
+
+def _assert_comments_allowed() -> None:
+    """Raise unless RCPond is permitted to post customer-visible comments.
+
+    Shared by `post_comment` and `notify_with_comment` so that the two cannot drift apart,
+    and so that `notify_with_comment` can apply the check *before* its first write rather
+    than inheriting it from the write it performs last.
+    """
+    if not ALLOW_COMMENTS_ON_SN_TICKETS:
+        msg = (
+            "Refusing to post a customer-visible comment: ALLOW_COMMENTS_ON_SN_TICKETS "
+            "is False. Comments notify the requester. Set the flag in rcpond.servicenow "
+            "to enable them, or post a work note instead."
+        )
+        raise RuntimeError(msg)
+
+
 class ServiceNow:
     """Simple wrapper around limited parts of the ServiceNow API."""
 
@@ -769,12 +856,14 @@ class ServiceNow:
         """True when requests carry an OAuth bearer token rather than only a gateway key."""
         return self._auth_mode is not AuthMode.token
 
-    def get_tickets(self, state: TicketState = TicketState.user_focus, query: str | None = None) -> list[Ticket]:
+    def get_tickets(
+        self, state: TicketStateFilter = TicketStateFilter.user_focus, query: str | None = None
+    ) -> list[Ticket]:
         """Get tickets that are applications for HPC/Azure credits.
 
         Parameters
         ----------
-        state : TicketState
+        state : TicketStateFilter
             Controls which tickets are returned:
             - ``user_focus`` (default): curated shortlist relevant to the current user or bot.
             - ``all_open``: all non-closed/resolved/cancelled tickets.
@@ -798,7 +887,7 @@ class ServiceNow:
         tickets = [Ticket(**_extract_ticket_fields(tkt, ticket_fields)) for tkt in resp.json()["result"]]
         self._assert_expected_ticket_type(tickets)
 
-        if state is TicketState.all_including_closed:
+        if state is TicketStateFilter.all_including_closed:
             return tickets
 
         ## user_focus and all_open both exclude closed/resolved/cancelled
@@ -807,7 +896,7 @@ class ServiceNow:
         ## Filtering keys on whether a human is behind the session, not on whether OAuth is
         ## in use: a Client Credentials session is OAuth-authenticated but is a bot, and
         ## must see exactly what static token auth sees.
-        if state is TicketState.all_open:
+        if state is TicketStateFilter.all_open:
             ## Bot: exclude tickets RCPond already handled; interactive: everything non-closed
             if not self._acts_as_user:
                 tickets = [t for t in tickets if not t.is_rcpond_processed()]
@@ -838,7 +927,9 @@ class ServiceNow:
             If no ticket matches, or if more than one matches (should not happen
             in practice — ServiceNow enforces uniqueness, but guarded defensively).
         """
-        matched = [t for t in self.get_tickets(state=TicketState.all_including_closed) if t.number == ticket_number]
+        matched = [
+            t for t in self.get_tickets(state=TicketStateFilter.all_including_closed) if t.number == ticket_number
+        ]
         if len(matched) == 0:
             err_msg = f"Ticket '{ticket_number}' not found."
             raise ValueError(err_msg)
@@ -923,7 +1014,7 @@ class ServiceNow:
             One entry per related ticket, each with the matched heuristic descriptions.
             The source ticket itself is never included.
         """
-        all_tickets = self.get_tickets(state=TicketState.all_including_closed)
+        all_tickets = self.get_tickets(state=TicketStateFilter.all_including_closed)
         candidates = [t for t in all_tickets if t.number != ticket.number]
 
         if len(candidates) > 50:
@@ -1006,6 +1097,311 @@ class ServiceNow:
         resp.raise_for_status()
         return resp.json()["result"]["assigned_to"]
 
+    ## ---- Watch list ----
+    ##
+    ## `watch_list` is how RCPond causes someone other than the requester to be notified.
+    ## Tagging a person with `@name` in a comment does *not* notify them; adding them here
+    ## and then commenting does. See planning/post-comments.md, "Spike attempt 2".
+    ##
+    ## Two ServiceNow behaviours shape every method below, both established by probing:
+    ##   1. A PATCH *replaces* `watch_list`; it never appends. Adding one watcher naively
+    ##      removes all the others, and returns HTTP 200 while doing it.
+    ##   2. An identifier ServiceNow does not recognise is silently dropped — again HTTP 200,
+    ##      no error, nothing stored.
+    ## Both failures are invisible in the response, so every write here is verified by
+    ## re-reading. The response is not evidence that anything happened.
+
+    def get_watchers(self, tkt: Ticket) -> list[dict[str, str]]:
+        """List the users on a ticket's watch list.
+
+        Parameters
+        ----------
+        tkt : Ticket
+            The ticket to read.
+
+        Returns
+        -------
+        list[dict[str, str]]
+            One dict per watcher, with ``value`` (sys_id) and ``display_value`` (name).
+            ``display_value`` is an empty string when the names cannot be matched to the
+            sys_ids with confidence — see `_parse_watch_list`.
+        """
+        resp = self.session.get(
+            f"{self._base_api_url}/{self._TABLE}/{tkt.sys_id}",
+            params={
+                "sysparm_display_value": "all",
+                "sysparm_exclude_reference_link": "true",
+                "sysparm_fields": "watch_list",
+            },
+        )
+        resp.raise_for_status()
+        return _parse_watch_list(resp.json()["result"].get("watch_list", ""))
+
+    def _write_watch_list(self, sys_id: str, values: list[str]) -> None:
+        """Replace the whole watch list. Callers must have read it first."""
+        resp = self.session.patch(
+            f"{self._base_api_url}/{self._TABLE}/{sys_id}",
+            json={"watch_list": ",".join(values)},
+        )
+        resp.raise_for_status()
+
+    def add_watcher(self, tkt: Ticket, identifier: str) -> list[dict[str, str]]:
+        """Add a user to a ticket's watch list, keeping everyone already on it.
+
+        Watch-list members are emailed when a comment is posted, so this is the mechanism
+        for notifying someone other than the requester. It is deliberately **not** behind
+        `ALLOW_COMMENTS_ON_SN_TICKETS`: adding a watcher sends no mail by itself. Note
+        that it is not inert either — the new watcher will be emailed the next time anyone,
+        including a human operator, comments on the ticket.
+
+        >>> sn.add_watcher(tkt, "someone@example.com")
+
+        Parameters
+        ----------
+        tkt : Ticket
+            The ticket to modify.
+        identifier : str
+            An email address or a sys_id, as `assign_to` accepts. ServiceNow resolves an
+            address to a user server-side on write.
+
+        Returns
+        -------
+        list[dict[str, str]]
+            The watch list after the change, in the form `get_watchers` returns.
+
+        Raises
+        ------
+        RuntimeError
+            If ServiceNow does not recognise `identifier`, or if someone already on the
+            list was lost.
+
+            An address belonging to somebody *already* watching is **not** an error: it
+            leaves the stored list unchanged, which looks identical to an unrecognised
+            address, so the two are told apart by resolving each existing watcher's sys_id
+            back to an address (see `_explain_empty_write`). Where that resolution is
+            unavailable — the lookup is per-instance — the two causes cannot be separated
+            and this raises for both, as it previously did in every case.
+        """
+        current = self.get_watchers(tkt)
+        existing = [w["value"] for w in current]
+        ## A sys_id already present can be recognised without writing at all, which is both
+        ## cheaper and the only form of idempotence that is unambiguous.
+        if identifier in existing:
+            return current
+
+        self._write_watch_list(tkt.sys_id, [*existing, identifier])
+
+        updated = self.get_watchers(tkt)
+        new_values = [w["value"] for w in updated]
+        self._assert_nobody_lost(tkt, existing, new_values)
+        if not set(new_values) - set(existing):
+            self._explain_empty_write(tkt, identifier, existing, new_values)
+        return updated
+
+    def _explain_empty_write(
+        self,
+        tkt: Ticket,
+        identifier: str,
+        existing: list[str],
+        new_values: list[str],
+    ) -> None:
+        """Raise, having first worked out *why* a watch-list write stored nothing.
+
+        Reached when ServiceNow accepted the write and the list came back unchanged, which
+        happens for two quite different reasons: the identifier is one it does not
+        recognise, or it resolved to somebody already watching. The stored list cannot tell
+        them apart, because it holds sys_ids while the caller supplied an address.
+
+        So the sys_ids are resolved *back* to addresses and compared. That is the one
+        direction the APIM gateway serves — ``GET /sys_user/{sys_id}`` returns 200 while the
+        collection search is 404 — and it is enough, because the only candidates are the
+        handful of people already on this ticket rather than every user in the instance.
+
+        Deliberately called only from the failure branch. The lookups cost one request per
+        existing watcher, and on the common path — adding somebody not yet watching — the
+        question never arises, so nothing is spent answering it.
+
+        Parameters
+        ----------
+        tkt : Ticket
+            The ticket, for the message.
+        identifier : str
+            What the caller passed.
+        existing : list[str]
+            The sys_ids on the list before the write.
+        new_values : list[str]
+            The sys_ids on it after, for the message.
+
+        Raises
+        ------
+        RuntimeError
+            Always. Naming one cause where the list could be checked, and both where it
+            could not.
+        """
+        ## A sys_id was already compared against the stored list before any write, so
+        ## reaching here with one means it genuinely is not recognised. Resolving the list
+        ## would buy nothing.
+        matched: bool
+        unresolved: list[str]
+        if _looks_like_a_sys_id(identifier):
+            matched, unresolved = False, []
+        else:
+            matched, unresolved = self._matches_an_existing_watcher(identifier, existing)
+
+        if matched:
+            ## Not a failure at all: the person is on the list and will be notified.
+            return
+
+        if unresolved:
+            msg = (
+                f"Watcher '{identifier}' was not added to ticket '{tkt.number}'. ServiceNow "
+                f"accepted the write and stored nothing, which means either that it does not "
+                f"recognise that identifier, or that the user is already watching. Which of "
+                f"the two could not be checked, because {len(unresolved)} of the existing "
+                f"watchers could not be resolved to an address: {unresolved}. The watch list "
+                f"is unchanged: {new_values}"
+            )
+        else:
+            msg = (
+                f"Watcher '{identifier}' was not added to ticket '{tkt.number}'. ServiceNow "
+                f"accepted the write and stored nothing, and does not recognise that "
+                f"identifier — every existing watcher was resolved and none of them has that "
+                f"address. The watch list is unchanged: {new_values}"
+            )
+        raise RuntimeError(msg)
+
+    def _matches_an_existing_watcher(self, address: str, existing: list[str]) -> tuple[bool, list[str]]:
+        """Is `address` the email address of somebody already on the watch list?
+
+        Parameters
+        ----------
+        address : str
+            An email address, compared case-insensitively — the two sides come from
+            different systems (a human or a ticket field, versus `sys_user`), so their
+            capitalisation cannot be assumed to agree.
+        existing : list[str]
+            sys_ids currently on the watch list.
+
+        Returns
+        -------
+        tuple[bool, list[str]]
+            Whether a match was found, and the sys_ids that could not be resolved at all.
+            A non-empty second element means the answer is "no match found" rather than
+            "no match exists", and the caller must not claim certainty.
+        """
+        wanted = address.strip().lower()
+        unresolved: list[str] = []
+        for sys_id in existing:
+            email = self._resolve_user_email(sys_id)
+            if email is None:
+                unresolved.append(sys_id)
+            elif email == wanted:
+                return True, []
+        return False, unresolved
+
+    def _resolve_user_email(self, sys_id: str) -> str | None:
+        """Return the email address recorded for a `sys_user` sys_id.
+
+        Returns `None` when the record could not be read at all — the gateway withholding
+        `sys_user`, a transport failure, a sys_id that no longer exists — as distinct from
+        `""` for a user who simply has no address on file. The distinction matters: the
+        first makes the caller's conclusion uncertain, the second does not.
+
+        Never raises. This runs only while composing an error message, and a failure to
+        look somebody up must not replace the real problem with a less informative one.
+
+        Parameters
+        ----------
+        sys_id : str
+            The `sys_user` record to read.
+
+        Returns
+        -------
+        str | None
+            The address in lower case, `""` if the user has none, or `None` if the record
+            could not be read.
+        """
+        try:
+            resp = self.session.get(
+                f"{self._base_api_url}/sys_user/{sys_id}",
+                params={"sysparm_fields": "sys_id,name,email"},
+            )
+        except requests.RequestException:
+            return None
+        if resp.status_code != 200:
+            return None
+        try:
+            result = resp.json().get("result", {})
+        except ValueError:
+            return None
+        if not isinstance(result, dict) or "email" not in result:
+            return None
+        return str(result["email"]).strip().lower()
+
+    def remove_watcher(self, tkt: Ticket, sys_id: str) -> list[dict[str, str]]:
+        """Remove a user from a ticket's watch list, keeping everyone else on it.
+
+        Takes a **sys_id only**, unlike `add_watcher`, which also accepts an address
+        because ServiceNow resolves it server-side on write. Removal has no equivalent.
+
+        Accepting an address here is now *possible* — `_resolve_user_email` turns the
+        stored sys_ids into addresses to compare against — but is deliberately not done.
+        Mistaking one user for another matters more when removing than when adding: adding
+        the wrong person sends them one stray email, while removing the wrong person stops
+        somebody being notified, with nothing to show that it happened. Worth revisiting
+        only if a caller actually needs it.
+
+        Removing someone who is not on the list is a no-op, not an error.
+
+        Parameters
+        ----------
+        tkt : Ticket
+            The ticket to modify.
+        sys_id : str
+            The sys_id of the watcher to remove.
+
+        Returns
+        -------
+        list[dict[str, str]]
+            The watch list after the change.
+
+        Raises
+        ------
+        RuntimeError
+            If the re-read shows the watcher still present, or someone else lost.
+        """
+        current = self.get_watchers(tkt)
+        existing = [w["value"] for w in current]
+        if sys_id not in existing:
+            return current
+
+        remaining = [v for v in existing if v != sys_id]
+        self._write_watch_list(tkt.sys_id, remaining)
+
+        updated = self.get_watchers(tkt)
+        new_values = [w["value"] for w in updated]
+        if sys_id in new_values:
+            msg = f"Watcher '{sys_id}' is still on ticket '{tkt.number}' after removal: {new_values}"
+            raise RuntimeError(msg)
+        self._assert_nobody_lost(tkt, remaining, new_values)
+        return updated
+
+    @staticmethod
+    def _assert_nobody_lost(tkt: Ticket, expected: list[str], actual: list[str]) -> None:
+        """Raise if any watcher that should have survived the write did not.
+
+        The guard that makes a read-modify-write trustworthy. Because a PATCH replaces the
+        field, a malformed payload removes people silently and successfully; without this
+        the caller would be told the operation worked.
+        """
+        lost = [v for v in expected if v not in actual]
+        if lost:
+            msg = (
+                f"Writing the watch list on ticket '{tkt.number}' lost existing watchers {lost}. "
+                f"Expected at least {expected}, found {actual}."
+            )
+            raise RuntimeError(msg)
+
     def post_note(self, tkt: Ticket, note: str, tool_name: str) -> None:
         """Post a work note to a ticket.
 
@@ -1047,7 +1443,16 @@ class ServiceNow:
         Returns
         -------
         None
+
+        Raises
+        ------
+        RuntimeError
+            If `ALLOW_COMMENTS_ON_SN_TICKETS` is False. The refusal is deliberately loud:
+            a caller that wants to carry on without commenting should check the flag
+            itself and choose, rather than have this method decide silently.
         """
+        _assert_comments_allowed()
+
         prefix = _note_prefix(tool_name)
 
         ## Appends to `comments`, the journal ServiceNow shows as "Additional comments".
@@ -1058,6 +1463,75 @@ class ServiceNow:
             json={"comments": prefix + comment},
         )
         resp.raise_for_status()
+
+    def notify_with_comment(
+        self,
+        tkt: Ticket,
+        comment: str,
+        tool_name: str,
+        notify: str | list[str] | None = None,
+    ) -> None:
+        """Add watchers to a ticket and then post a comment, so that they are emailed.
+
+        The only supported way to notify someone other than the requester. It exists
+        because the two underlying calls are **order-dependent in a way neither of their
+        names suggests**: ServiceNow mails the watch list as it stands at the moment the
+        comment is written, so `post_comment` followed by `add_watcher` produces a ticket
+        that looks entirely correct — watcher present, comment present — while the watcher
+        was never told. Nothing about the result afterwards reveals the mistake, which is
+        why the ordering lives here rather than in each caller.
+
+        Everything that can be checked is checked before the first write, so a refusal
+        leaves the ticket untouched:
+
+        - the comment gate, which `add_watcher` deliberately does not honour, so that a
+          shut gate cannot leave behind a watcher who is then mailed the next time a
+          *human* comments on the ticket;
+        - the watchers themselves, since `add_watcher` raises if ServiceNow does not
+          recognise an identifier. A comment is a permanent, customer-visible journal
+          entry that cannot be withdrawn, so it is not posted at all if the notification
+          it was meant to carry would not reach anyone.
+
+        >>> sn.notify_with_comment(tkt, "Your account is ready.", "github_onboarding", notify="colleague@example.com")
+
+        Parameters
+        ----------
+        tkt : Ticket
+            The ticket to comment on.
+        comment : str
+            The comment text, which the requester and every watcher will see. Should be
+            template-rendered rather than LLM-composed — see `post_comment`.
+        tool_name : str
+            Identifies the tool, included in the RCPond prefix.
+        notify : str | list[str] | None
+            Email addresses or sys_ids to add to the watch list first. `None` posts a plain
+            comment, which still notifies the requester.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        RuntimeError
+            If comments are disabled, or if a watcher could not be added. In both cases no
+            comment is posted. Note that with several watchers the additions are not
+            atomic: if a later one fails, the earlier ones remain on the ticket. They are
+            not mailed by this call, but they will be by the next comment on that ticket,
+            so a caller retrying after a failure should expect them to be there already —
+            `add_watcher` is idempotent for a sys_id, which makes the retry safe.
+        """
+        ## Before anything is written. `add_watcher` is not gated, so leaving this to
+        ## `post_comment` at the end would mutate the watch list and then refuse.
+        _assert_comments_allowed()
+
+        identifiers = [notify] if isinstance(notify, str) else (notify or [])
+        for identifier in identifiers:
+            ## Raises if ServiceNow does not recognise the identifier, which aborts before
+            ## the comment is written.
+            self.add_watcher(tkt, identifier)
+
+        self.post_comment(tkt, comment=comment, tool_name=tool_name)
 
     def _fetch_current_user_claims(self) -> dict:
         """Return identity claims for the current OAuth user.

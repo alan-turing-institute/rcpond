@@ -5,6 +5,7 @@ import json
 import os
 import time
 from datetime import datetime
+from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import MagicMock, call, patch
 
@@ -19,7 +20,7 @@ from rcpond.servicenow import (
     RelatedTicketMatch,
     ServiceNow,
     Ticket,
-    TicketState,
+    TicketStateFilter,
 )
 
 
@@ -31,6 +32,22 @@ def test_fullticket_alias_warns_and_resolves_to_new_class():
 
 def test_fullticket_alias_is_listed_in_dir():
     assert "FullTicket" in dir(servicenow)
+
+
+def test_ticketstate_alias_warns_and_resolves_to_new_enum():
+    with pytest.warns(DeprecationWarning, match="TicketState is deprecated"):
+        alias = servicenow.TicketState
+    assert alias is TicketStateFilter
+
+
+def test_ticketstate_alias_is_listed_in_dir():
+    assert "TicketState" in dir(servicenow)
+
+
+def test_unknown_attribute_still_raises():
+    """The alias table must not turn a typo into a silent miss."""
+    with pytest.raises(AttributeError, match="no attribute 'NoSuchName'"):
+        _ = servicenow.NoSuchName
 
 
 def _make_jwt(sub: str) -> str:
@@ -477,6 +494,24 @@ def test_parse_comment_display_values():
 ## ── get_comments / post_comment ─────────────────────────────────────────────
 
 
+@pytest.fixture()
+def _comments_enabled(monkeypatch):
+    """Open the customer-visible-comment gate for the duration of one test.
+
+    Every test here sets `ALLOW_COMMENTS_ON_SN_TICKETS` explicitly, in whichever direction
+    it needs, rather than relying on the module default. The default is expected to change
+    as this feature is rolled out, and a test that silently depends on it would start
+    passing or failing for reasons that have nothing to do with the code under test.
+    """
+    monkeypatch.setattr(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True)
+
+
+@pytest.fixture()
+def _comments_disabled(monkeypatch):
+    """Close the customer-visible-comment gate. See `_comments_enabled`."""
+    monkeypatch.setattr(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", False)
+
+
 ## A `comments` display-value string as ServiceNow returns it. Note the journal name:
 ## `comments` is surfaced as "Additional comments", not "Work notes".
 _COMMENTS_DISPLAY_VALUE = (
@@ -514,6 +549,21 @@ def test_get_comments_on_a_ticket_with_none(sn_instance, ticket):
         assert sn_instance.get_comments(ticket) == []
 
 
+@pytest.mark.usefixtures("_comments_disabled")
+def test_post_comment_raises_when_the_gate_is_closed(sn_instance, ticket):
+    """With comments disabled, post_comment refuses loudly and writes nothing.
+
+    Refusing rather than quietly doing nothing is deliberate. A silent no-op is exactly the
+    failure mode that made the `state` field so expensive to diagnose: the caller is told
+    the write succeeded, the recipient never hears, and nothing looks wrong.
+    """
+    with pytest.raises(RuntimeError, match="ALLOW_COMMENTS_ON_SN_TICKETS"):
+        sn_instance.post_comment(ticket, "Hello researcher", tool_name="post_freeform_comment")
+
+    sn_instance.session.patch.assert_not_called()
+
+
+@pytest.mark.usefixtures("_comments_enabled")
 def test_post_comment_patches_only_the_comments_field(sn_instance, ticket):
     """post_comment writes `comments`, and must not touch `work_notes`."""
     sn_instance.post_comment(ticket, "Hello researcher", tool_name="post_freeform_comment")
@@ -527,6 +577,7 @@ def test_post_comment_patches_only_the_comments_field(sn_instance, ticket):
     assert payload["comments"].endswith("Hello researcher")
 
 
+@pytest.mark.usefixtures("_comments_enabled")
 def test_post_comment_is_recognised_as_an_rcpond_note(sn_instance, ticket):
     """A comment RCPond posts must be identifiable as RCPond's own by the audit logic.
 
@@ -543,6 +594,7 @@ def test_post_comment_is_recognised_as_an_rcpond_note(sn_instance, ticket):
     assert not servicenow._is_manual_note(entry)
 
 
+@pytest.mark.usefixtures("_comments_enabled")
 def test_post_comment_records_the_tool_name(sn_instance, ticket):
     """The posting tool is recoverable from the comment, as it is for work notes."""
     sn_instance.post_comment(ticket, "Hello researcher", tool_name="github_onboarding")
@@ -553,12 +605,526 @@ def test_post_comment_records_the_tool_name(sn_instance, ticket):
     assert match.group(1) == "github_onboarding"
 
 
+@pytest.mark.usefixtures("_comments_enabled")
 def test_post_comment_raises_on_http_error(sn_instance, ticket):
     """A failed write is not swallowed: comments reach a researcher, so silence is unsafe."""
     sn_instance.session.patch.return_value.raise_for_status.side_effect = _requests.HTTPError("500")
 
     with pytest.raises(_requests.HTTPError):
         sn_instance.post_comment(ticket, "Hello researcher", tool_name="post_freeform_comment")
+
+
+## ── get_watchers / add_watcher ──────────────────────────────────────────────
+
+## Synthetic sys_ids. No real identifier belongs in the repo, but the *shape* is part of what
+## these tests check — 32 hex characters, and in particular never containing a comma — so
+## these keep the shape while being obviously invented.
+_WATCHER_A = "a" * 31 + "1"
+_WATCHER_B = "b" * 31 + "2"
+_WATCHER_B_EMAIL = "second.watcher@example.com"
+
+
+class _FakeResponse:
+    """Just enough of a `requests.Response` for the ServiceNow client."""
+
+    def __init__(self, payload: dict, error: Exception | None = None, status_code: int = 200) -> None:
+        self._payload = payload
+        self._error = error
+        self.status_code = status_code
+
+    def raise_for_status(self) -> None:
+        if self._error is not None:
+            raise self._error
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class _FakeWatchListSession:
+    """A session that models the ServiceNow behaviour which makes this feature dangerous.
+
+    Two real behaviours, both established by `scripts/probe_watch_list.py`:
+
+    1. **A PATCH replaces `watch_list`; it does not append.** This is the whole reason
+       `add_watcher` is not a one-line method.
+    2. **An unrecognised identifier is silently dropped** — HTTP 200, nothing stored.
+
+    Modelling them rather than scripting replies matters. A canned `side_effect` list hands
+    back whatever the test author expected, so it cannot fail when the code under test is
+    wrong about how the API behaves: it would confirm the author's model, not the method.
+    Here the fake is faithful and uncooperative, so a destructive `add_watcher` genuinely
+    loses a watcher and the assertion genuinely fails.
+    """
+
+    def __init__(
+        self,
+        sys_ids: list[str],
+        *,
+        resolves: dict[str, str] | None = None,
+        display: str = "",
+        emails: dict[str, str] | None = None,
+        sys_user_status: int = 200,
+    ) -> None:
+        self.value = ",".join(sys_ids)
+        self.display = display
+        ## Identifiers ServiceNow would recognise, mapped to the sys_id they resolve to.
+        ## Anything not in here (and not already a known sys_id) is dropped on write.
+        self.resolves = {_WATCHER_A: _WATCHER_A, _WATCHER_B: _WATCHER_B, **(resolves or {})}
+        ## What `GET /sys_user/{sys_id}` returns. Separate from `resolves` on purpose: the
+        ## gateway exposes these two directions independently, and the whole point of the
+        ## disambiguation is that only this one is a lookup RCPond can perform itself.
+        self.emails = emails or {}
+        ## 404 here models the gateway withholding `sys_user` on an instance, which is the
+        ## case the code has to degrade through rather than crash on.
+        self.sys_user_status = sys_user_status
+        self.patches: list[dict] = []
+        self.sys_user_gets: list[str] = []
+
+        self.patch_error: Exception | None = None
+
+    def get(self, url: str = "", **_kwargs) -> _FakeResponse:
+        if "/sys_user/" in url:
+            sys_id = url.rsplit("/", 1)[-1]
+            self.sys_user_gets.append(sys_id)
+            if self.sys_user_status != 200:
+                return _FakeResponse({}, status_code=self.sys_user_status)
+            record = {"sys_id": sys_id, "name": ""}
+            if sys_id in self.emails:
+                record["email"] = self.emails[sys_id]
+            return _FakeResponse({"result": record})
+        return _FakeResponse({"result": {"watch_list": {"value": self.value, "display_value": self.display}}})
+
+    def _store(self, submitted: str) -> None:
+        kept = [self.resolves[e] for e in (x.strip() for x in submitted.split(",")) if e in self.resolves]
+        self.value = ",".join(dict.fromkeys(kept))
+
+    def patch(self, *_args, **kwargs) -> _FakeResponse:
+        ## Every PATCH is recorded in order, including the `comments` write, because the
+        ## ordering between the two is itself the thing `notify_with_comment` must get
+        ## right: a watcher added after the comment is notified of nothing.
+        self.patches.append(kwargs["json"])
+        if self.patch_error is None and "watch_list" in kwargs["json"]:
+            self._store(kwargs["json"]["watch_list"])
+        return _FakeResponse({"result": {}}, error=self.patch_error)
+
+
+class _LosesExistingWatchersSession(_FakeWatchListSession):
+    """A server that keeps only the last identifier written.
+
+    Not behaviour anyone has observed — it exists so that `add_watcher`'s "did everyone
+    already there survive?" check is covered by a test rather than merely asserted in a
+    comment. The faithful fake above will never produce this, which is precisely why it
+    needs its own stub.
+    """
+
+    def _store(self, submitted: str) -> None:
+        last = [x.strip() for x in submitted.split(",") if x.strip()][-1]
+        self.value = self.resolves.get(last, "")
+
+
+def test_get_watchers_on_an_empty_watch_list(sn_instance, ticket):
+    """No watchers yields an empty list, not a list containing one empty string."""
+    sn_instance.session = _FakeWatchListSession([])
+    assert sn_instance.get_watchers(ticket) == []
+
+
+def test_get_watchers_pairs_display_names_when_unambiguous(sn_instance, ticket):
+    """When the two sides agree in length, each sys_id carries its name."""
+    sn_instance.session = _FakeWatchListSession([_WATCHER_A, _WATCHER_B], display="First Watcher,Second Watcher")
+
+    assert sn_instance.get_watchers(ticket) == [
+        {"value": _WATCHER_A, "display_value": "First Watcher"},
+        {"value": _WATCHER_B, "display_value": "Second Watcher"},
+    ]
+
+
+def test_get_watchers_does_not_mis_pair_a_name_containing_a_comma(sn_instance, ticket):
+    """A display name with a comma must not corrupt the list.
+
+    Both sides come back comma-separated. Splitting `display_value` turns
+    'Surname, Forename' into two entries, which would shift every later name onto the wrong
+    sys_id — wrong, and silently so. The sys_ids are fixed-width hex and never contain a
+    comma, so they are authoritative; names are dropped when the two sides disagree rather
+    than guessed at.
+    """
+    sn_instance.session = _FakeWatchListSession([_WATCHER_A, _WATCHER_B], display="Surname, Forename,Second Watcher")
+
+    watchers = sn_instance.get_watchers(ticket)
+
+    assert [w["value"] for w in watchers] == [_WATCHER_A, _WATCHER_B]
+    assert [w["display_value"] for w in watchers] == ["", ""]
+
+
+def test_add_watcher_preserves_the_existing_watchers(sn_instance, ticket):
+    """The whole point: a PATCH overwrites `watch_list`, so the write must carry everyone.
+
+    The fake drops whatever the write omits, exactly as ServiceNow does, so an
+    `add_watcher` that sends only the new identifier really does lose the existing watcher
+    here. A ticket with an *empty* watch list could not catch that — appending and
+    overwriting are indistinguishable from empty — which is how this would reach production.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    sn_instance.add_watcher(ticket, _WATCHER_B)
+
+    assert fake.value.split(",") == [_WATCHER_A, _WATCHER_B]
+
+
+def test_add_watcher_resolves_an_email_address(sn_instance, ticket):
+    """An email address is accepted, as it is by `assign_to`; ServiceNow resolves it."""
+    fake = _FakeWatchListSession([_WATCHER_A], resolves={_WATCHER_B_EMAIL: _WATCHER_B})
+    sn_instance.session = fake
+
+    result = sn_instance.add_watcher(ticket, _WATCHER_B_EMAIL)
+
+    assert fake.value.split(",") == [_WATCHER_A, _WATCHER_B]
+    assert [w["value"] for w in result] == [_WATCHER_A, _WATCHER_B]
+
+
+def test_add_watcher_is_idempotent(sn_instance, ticket):
+    """Adding someone already watching changes nothing and writes nothing."""
+    fake = _FakeWatchListSession([_WATCHER_A, _WATCHER_B])
+    sn_instance.session = fake
+
+    result = sn_instance.add_watcher(ticket, _WATCHER_B)
+
+    assert fake.patches == []
+    assert [w["value"] for w in result] == [_WATCHER_A, _WATCHER_B]
+
+
+def test_add_watcher_raises_when_the_identifier_is_not_recognised(sn_instance, ticket):
+    """An unrecognised address must fail loudly, and must not drop the existing watchers.
+
+    ServiceNow signals an unknown reference by accepting the write and storing nothing —
+    HTTP 200, no error. Left unchecked that would post a comment nobody is notified of,
+    which is the failure mode this whole feature exists to avoid. The fake reproduces it
+    rather than being told to return it.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    with pytest.raises(RuntimeError, match="nobody@example.com"):
+        sn_instance.add_watcher(ticket, "nobody@example.com")
+
+    ## The pre-existing watcher is still there: failing must not also destroy the list.
+    assert fake.value == _WATCHER_A
+
+
+## ── add_watcher: telling "already watching" from "not recognised" ───────────
+
+## Both leave the stored list unchanged after an *email* write, because ServiceNow resolves
+## the address itself and dedupes. The two are distinguished by resolving each sys_id
+## already on the list back to an address — `GET /sys_user/{sys_id}`, the one direction the
+## APIM gateway serves (the collection search is 404). See planning/post-comments.md.
+
+
+def test_add_watcher_accepts_an_email_for_someone_already_watching(sn_instance, ticket):
+    """The case that used to raise: an address belonging to an existing watcher.
+
+    Nothing is stored because ServiceNow resolves the address to a sys_id already on the
+    list. That is success — the intended recipient *will* be notified — and treating it as
+    failure made `add_watcher` unusable for the common "add a watcher, comment repeatedly"
+    pattern, since the second call always failed.
+    """
+    fake = _FakeWatchListSession(
+        [_WATCHER_B],
+        resolves={_WATCHER_B_EMAIL: _WATCHER_B},
+        emails={_WATCHER_B: _WATCHER_B_EMAIL},
+    )
+    sn_instance.session = fake
+
+    result = sn_instance.add_watcher(ticket, _WATCHER_B_EMAIL)
+
+    assert [w["value"] for w in result] == [_WATCHER_B]
+
+
+def test_add_watcher_matches_an_address_regardless_of_case(sn_instance, ticket):
+    """Addresses are case-insensitive, and the two sides come from different systems.
+
+    The caller's address is typed by a human or lifted from a ticket field; the stored one
+    comes from `sys_user`. Comparing them literally would make the disambiguation fail on a
+    capitalised address and fall through to a misleading "not recognised".
+    """
+    fake = _FakeWatchListSession(
+        [_WATCHER_B],
+        resolves={_WATCHER_B_EMAIL.upper(): _WATCHER_B},
+        emails={_WATCHER_B: _WATCHER_B_EMAIL},
+    )
+    sn_instance.session = fake
+
+    assert [w["value"] for w in sn_instance.add_watcher(ticket, _WATCHER_B_EMAIL.upper())] == [_WATCHER_B]
+
+
+def test_add_watcher_error_names_the_single_cause_when_the_list_was_checked(sn_instance, ticket):
+    """With every watcher resolved and none matching, "not recognised" is now a fact.
+
+    The old message had to offer both causes. Once the list has been checked the remaining
+    explanation is the only one, and the message should say so rather than hedge — an error
+    that lists two possibilities invites the reader to assume the harmless one.
+    """
+    fake = _FakeWatchListSession([_WATCHER_B], emails={_WATCHER_B: _WATCHER_B_EMAIL})
+    sn_instance.session = fake
+
+    with pytest.raises(RuntimeError, match="does not recognise") as excinfo:
+        sn_instance.add_watcher(ticket, "nobody@example.com")
+
+    assert "already watching" not in str(excinfo.value)
+    assert fake.value == _WATCHER_B
+
+
+def test_add_watcher_keeps_the_ambiguity_when_the_lookup_is_unavailable(sn_instance, ticket):
+    """A gateway that withholds `sys_user` degrades to the previous behaviour, and says so.
+
+    ACLs are per-instance, so this route working on Dev proves nothing about production.
+    When the list cannot be checked the honest answer is still "one of these two things",
+    and the message must not claim the certainty the test above asserts.
+    """
+    fake = _FakeWatchListSession([_WATCHER_B], sys_user_status=404)
+    sn_instance.session = fake
+
+    with pytest.raises(RuntimeError, match="already watching") as excinfo:
+        sn_instance.add_watcher(ticket, "nobody@example.com")
+
+    assert "could not be checked" in str(excinfo.value)
+    assert fake.value == _WATCHER_B
+
+
+def test_add_watcher_does_not_look_up_anyone_on_the_happy_path(sn_instance, ticket):
+    """The lookups cost one request per existing watcher, so they run only when needed.
+
+    Deferring them to the failure branch keeps the normal case — adding someone who is not
+    yet watching — at exactly the cost it had before, while still buying the certainty.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A], resolves={_WATCHER_B_EMAIL: _WATCHER_B})
+    sn_instance.session = fake
+
+    sn_instance.add_watcher(ticket, _WATCHER_B_EMAIL)
+
+    assert fake.sys_user_gets == []
+
+
+def test_add_watcher_does_not_look_up_anyone_for_a_sys_id(sn_instance, ticket):
+    """A sys_id needs no lookup: it is compared against the stored list directly.
+
+    An unrecognised *sys_id* is therefore already unambiguous, so spending requests to
+    resolve the list would buy nothing.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A], emails={_WATCHER_A: "first.watcher@example.com"})
+    sn_instance.session = fake
+
+    with pytest.raises(RuntimeError, match="does not recognise"):
+        sn_instance.add_watcher(ticket, "c" * 31 + "3")
+
+    assert fake.sys_user_gets == []
+
+
+def test_add_watcher_raises_if_an_existing_watcher_was_lost(sn_instance, ticket):
+    """A write that silently drops someone is caught by the re-read, not assumed away."""
+    fake = _LosesExistingWatchersSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    with pytest.raises(RuntimeError, match=_WATCHER_A):
+        sn_instance.add_watcher(ticket, _WATCHER_B)
+
+
+def test_add_watcher_raises_on_http_error(sn_instance, ticket):
+    """A failed write is not swallowed."""
+    fake = _FakeWatchListSession([])
+    fake.patch_error = _requests.HTTPError("500")
+    sn_instance.session = fake
+
+    with pytest.raises(_requests.HTTPError):
+        sn_instance.add_watcher(ticket, _WATCHER_B)
+
+
+def test_remove_watcher_removes_only_the_named_watcher(sn_instance, ticket):
+    """Removal is the same read-modify-write, and must not take anyone else with it."""
+    fake = _FakeWatchListSession([_WATCHER_A, _WATCHER_B])
+    sn_instance.session = fake
+
+    result = sn_instance.remove_watcher(ticket, _WATCHER_B)
+
+    assert fake.value == _WATCHER_A
+    assert [w["value"] for w in result] == [_WATCHER_A]
+
+
+def test_remove_watcher_is_a_no_op_when_not_watching(sn_instance, ticket):
+    """Removing someone who is not on the list writes nothing and raises nothing.
+
+    The integration test calls this unconditionally to establish its precondition, so a
+    no-op on an absent watcher is required behaviour, not merely tolerated.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    result = sn_instance.remove_watcher(ticket, _WATCHER_B)
+
+    assert fake.patches == []
+    assert [w["value"] for w in result] == [_WATCHER_A]
+
+
+def test_remove_watcher_empties_the_list_when_removing_the_last_watcher(sn_instance, ticket):
+    """Clearing the final watcher writes an empty string, and is not mistaken for a failure."""
+    fake = _FakeWatchListSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    assert sn_instance.remove_watcher(ticket, _WATCHER_A) == []
+    assert fake.value == ""
+
+
+def test_add_watcher_is_not_gated_by_the_comment_toggle(sn_instance, ticket):
+    """Adding a watcher sends no mail, so the customer-visible-comment gate does not apply.
+
+    Asserted explicitly, and with the gate shut, so that someone later tempted to tidy up by
+    putting every outward-facing write behind one flag has to change a test that says why.
+    """
+    fake = _FakeWatchListSession([])
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", False):
+        sn_instance.add_watcher(ticket, _WATCHER_B)
+
+    assert fake.value == _WATCHER_B
+
+
+## ── notify_with_comment ─────────────────────────────────────────────────────
+
+## The helper exists for one reason: the two writes it makes are order-dependent and the
+## ordering is not self-evident from either method's name. Every test below is about the
+## sequence or about what happens when one half fails, rather than about the writes
+## themselves, which the sections above already cover.
+
+
+def _watch_list_patches(fake: _FakeWatchListSession) -> list[dict]:
+    return [p for p in fake.patches if "watch_list" in p]
+
+
+def _comment_patches(fake: _FakeWatchListSession) -> list[dict]:
+    return [p for p in fake.patches if "comments" in p]
+
+
+def test_notify_with_comment_adds_the_watcher_before_posting(sn_instance, ticket):
+    """The ordering constraint, asserted directly.
+
+    ServiceNow notifies the watch list as it stands *when the comment is posted*. A watcher
+    added afterwards is notified of nothing, and nothing about the resulting ticket looks
+    wrong — the watcher is there, the comment is there, and no mail was ever sent. That is
+    unfalsifiable after the fact, so it is pinned here.
+    """
+    fake = _FakeWatchListSession([])
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "t", notify=_WATCHER_B)
+
+    ## Each PATCH reduced to the field it wrote, in the order the calls were made. The
+    ## values are dropped deliberately: what matters here is which write came first.
+    assert [list(p) for p in fake.patches] == [["watch_list"], ["comments"]]
+    assert fake.value == _WATCHER_B
+
+
+def test_notify_with_comment_checks_the_gate_before_touching_the_watch_list(sn_instance, ticket):
+    """A shut gate must leave the ticket completely unmodified.
+
+    `add_watcher` is deliberately not gated, so the naive ordering — add, then comment —
+    mutates the watch list and *then* discovers it is not allowed to comment. The ticket is
+    left with a watcher nobody asked for, who is then mailed the next time a human comments
+    on it. Checking the gate first is what makes the helper abort cleanly.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    with (
+        patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", False),
+        pytest.raises(RuntimeError, match="ALLOW_COMMENTS_ON_SN_TICKETS"),
+    ):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "t", notify=_WATCHER_B)
+
+    assert fake.patches == []
+    assert fake.value == _WATCHER_A
+
+
+def test_notify_with_comment_does_not_post_if_the_watcher_cannot_be_added(sn_instance, ticket):
+    """Failing to add the watcher must stop the comment, not merely be logged.
+
+    The comment is the irreversible half: a journal entry cannot be withdrawn. If the point
+    of the comment was to notify someone and that someone is not on the list, posting
+    anyway produces a permanent, customer-visible message that quietly did not do its job.
+    """
+    fake = _FakeWatchListSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    with (
+        patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True),
+        pytest.raises(RuntimeError, match="nobody@example.com"),
+    ):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "t", notify="nobody@example.com")
+
+    assert _comment_patches(fake) == []
+    assert fake.value == _WATCHER_A
+
+
+def test_notify_with_comment_posts_with_no_watcher_when_none_is_named(sn_instance, ticket):
+    """`notify=None` is a plain comment: the requester is notified, nobody is added."""
+    fake = _FakeWatchListSession([_WATCHER_A])
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "t")
+
+    assert _watch_list_patches(fake) == []
+    assert len(_comment_patches(fake)) == 1
+    assert fake.value == _WATCHER_A
+
+
+def test_notify_with_comment_accepts_several_watchers(sn_instance, ticket):
+    """All named watchers are on the list before the single comment goes out."""
+    fake = _FakeWatchListSession([], resolves={_WATCHER_B_EMAIL: _WATCHER_B})
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True):
+        sn_instance.notify_with_comment(
+            ticket, "Your request is in progress.", "t", notify=[_WATCHER_A, _WATCHER_B_EMAIL]
+        )
+
+    assert fake.value.split(",") == [_WATCHER_A, _WATCHER_B]
+    assert len(_comment_patches(fake)) == 1
+    ## The comment is last: both watchers were in place before anyone was mailed.
+    assert "comments" in fake.patches[-1]
+
+
+def test_notify_with_comment_proceeds_when_the_watcher_is_already_watching(sn_instance, ticket):
+    """Someone already on the list is not an error — the comment still goes out.
+
+    `add_watcher` short-circuits on a sys_id it can already see, writing nothing. The helper
+    must read that as success, or a second notification to the same person would fail.
+    """
+    fake = _FakeWatchListSession([_WATCHER_B])
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "t", notify=_WATCHER_B)
+
+    assert _watch_list_patches(fake) == []
+    assert len(_comment_patches(fake)) == 1
+
+
+def test_notify_with_comment_carries_the_rcpond_prefix(sn_instance, ticket):
+    """It routes through `post_comment`, so the comment is still recognisable as RCPond's.
+
+    Guards against the helper growing its own PATCH and bypassing both the prefix and the
+    gate that `post_comment` applies.
+    """
+    fake = _FakeWatchListSession([])
+    sn_instance.session = fake
+
+    with patch.object(servicenow, "ALLOW_COMMENTS_ON_SN_TICKETS", True):
+        sn_instance.notify_with_comment(ticket, "Your request is in progress.", "github_onboarding")
+
+    posted = _comment_patches(fake)[0]["comments"]
+    assert "github_onboarding" in posted
+    assert posted.endswith("Your request is in progress.")
 
 
 ## ── is_rcpond_processed / is_rcpond_most_recent_process ─────────────────────
@@ -847,7 +1413,7 @@ def _setup_session(sn_instance, raw_tickets: list[dict]) -> None:
     sn_instance.session.get.return_value.raise_for_status = MagicMock()
 
 
-## OAuth/bot behaviour across TicketState values.
+## OAuth/bot behaviour across TicketStateFilter values.
 
 _COMMON_RAW_TICKETS = [
     _raw_ticket(number="unassigned_new", state="New", assigned_to=""),
@@ -890,13 +1456,13 @@ _BOT_USER_FOCUS = {"unassigned_new", "human_note", "unassigned_in_progress"}
 @pytest.mark.parametrize(
     ("auth_mode", "state", "expected"),
     [
-        (AuthMode.oauth_user, TicketState.all_open, _INTERACTIVE_ALL_OPEN),
-        (AuthMode.oauth_user, TicketState.user_focus, _INTERACTIVE_USER_FOCUS),
-        (AuthMode.token, TicketState.all_open, _BOT_ALL_OPEN),
-        (AuthMode.token, TicketState.user_focus, _BOT_USER_FOCUS),
+        (AuthMode.oauth_user, TicketStateFilter.all_open, _INTERACTIVE_ALL_OPEN),
+        (AuthMode.oauth_user, TicketStateFilter.user_focus, _INTERACTIVE_USER_FOCUS),
+        (AuthMode.token, TicketStateFilter.all_open, _BOT_ALL_OPEN),
+        (AuthMode.token, TicketStateFilter.user_focus, _BOT_USER_FOCUS),
         ## Same expectations as static token, deliberately:
-        (AuthMode.oauth_client_credentials, TicketState.all_open, _BOT_ALL_OPEN),
-        (AuthMode.oauth_client_credentials, TicketState.user_focus, _BOT_USER_FOCUS),
+        (AuthMode.oauth_client_credentials, TicketStateFilter.all_open, _BOT_ALL_OPEN),
+        (AuthMode.oauth_client_credentials, TicketStateFilter.user_focus, _BOT_USER_FOCUS),
     ],
     ids=[
         "interactive_all_open",
@@ -979,7 +1545,7 @@ def test_get_tickets_uses_an_explicit_query_when_given():
     sn = _make_sn()
     _setup_session(sn, [_raw_ticket(number="ok")])
 
-    sn.get_tickets(state=TicketState.all_including_closed, query="short_description=A^ORshort_description=B")
+    sn.get_tickets(state=TicketStateFilter.all_including_closed, query="short_description=A^ORshort_description=B")
 
     assert sn.session.get.call_args.kwargs["params"]["sysparm_query"] == "short_description=A^ORshort_description=B"
 
@@ -988,7 +1554,7 @@ def test_get_tickets_uses_the_configured_query_by_default():
     sn = _make_sn()
     _setup_session(sn, [_raw_ticket(number="ok")])
 
-    sn.get_tickets(state=TicketState.all_including_closed)
+    sn.get_tickets(state=TicketStateFilter.all_including_closed)
 
     assert sn.session.get.call_args.kwargs["params"]["sysparm_query"] == _TEST_QUERY
 
@@ -1009,7 +1575,7 @@ def test_get_tickets_rejects_a_ticket_of_another_type():
     _setup_session(sn, [_raw_ticket(number="ok"), _FOREIGN_TYPE_TICKET])
 
     with pytest.raises(ValueError, match="foreign_type"):
-        sn.get_tickets(state=TicketState.all_open)
+        sn.get_tickets(state=TicketStateFilter.all_open)
 
 
 def test_get_tickets_rejects_an_unclassifiable_ticket():
@@ -1021,7 +1587,7 @@ def test_get_tickets_rejects_an_unclassifiable_ticket():
     _setup_session(sn, [_raw_ticket(number="ok"), _UNCLASSIFIABLE_TICKET])
 
     with pytest.raises(ValueError, match="unknown_type"):
-        sn.get_tickets(state=TicketState.all_open)
+        sn.get_tickets(state=TicketStateFilter.all_open)
 
 
 def test_get_tickets_error_names_the_expected_type():
@@ -1030,14 +1596,14 @@ def test_get_tickets_error_names_the_expected_type():
     _setup_session(sn, [_FOREIGN_TYPE_TICKET])
 
     with pytest.raises(ValueError, match="compute_allocation_request"):
-        sn.get_tickets(state=TicketState.all_open)
+        sn.get_tickets(state=TicketStateFilter.all_open)
 
 
 def test_get_tickets_accepts_tickets_of_the_expected_type():
     sn = _make_sn(ticket_type="compute_allocation_request")
     _setup_session(sn, _COMMON_RAW_TICKETS)
 
-    tickets = sn.get_tickets(state=TicketState.all_including_closed)
+    tickets = sn.get_tickets(state=TicketStateFilter.all_including_closed)
 
     assert len(tickets) == len(_COMMON_RAW_TICKETS)
 
@@ -1047,18 +1613,18 @@ def test_get_tickets_skips_the_check_without_an_expected_type():
     sn = _make_sn(ticket_type=None)
     _setup_session(sn, [_raw_ticket(number="ok"), _FOREIGN_TYPE_TICKET, _UNCLASSIFIABLE_TICKET])
 
-    tickets = sn.get_tickets(state=TicketState.all_including_closed)
+    tickets = sn.get_tickets(state=TicketStateFilter.all_including_closed)
 
     assert {t.number for t in tickets} == {"ok", "foreign_type", "unknown_type"}
 
 
 def test_get_tickets_all_including_closed_returns_everything(sn_instance):
-    """TicketState.all_including_closed bypasses all filters: returns every ticket regardless of state or assignment."""
+    """TicketStateFilter.all_including_closed bypasses all filters: returns every ticket regardless of state or assignment."""
 
     assert sn_instance._auth_mode is AuthMode.token
 
     _setup_session(sn_instance, _COMMON_RAW_TICKETS)
-    tickets = sn_instance.get_tickets(state=TicketState.all_including_closed)
+    tickets = sn_instance.get_tickets(state=TicketStateFilter.all_including_closed)
 
     assert {t.number for t in tickets} == {
         "unassigned_new",
@@ -1215,7 +1781,7 @@ def test_sys_user_lookup_via_apim(dev_instance_sn):
         pytest.skip("Requires OAuth authentication")
 
     ## Get a known sys_id from an assigned ticket's assignee field
-    all_tickets = dev_instance_sn.get_tickets(TicketState.all_open)
+    all_tickets = dev_instance_sn.get_tickets(TicketStateFilter.all_open)
     assigned = [t for t in all_tickets if t.assigned_to]
     if not assigned:
         pytest.skip("No assigned tickets available to extract a sys_id from")
@@ -1324,7 +1890,82 @@ def test_post_note(dev_instance_sn):
     assert after_work_note_count == before_work_note_count + 2
 
 
+## Real identifiers for the watch-list integration test live outside the repo: they name a
+## person who has agreed to be used for testing, which is personal data and does not belong
+## in version control. Shape:
+##     {"watcher_email": "someone@example.com",
+##      "watcher_sys_id": "<their 32-character sys_user sys_id>"}
+##
+## Both are needed, and for different reasons. The *email* is what the test adds, so the run
+## exercises ServiceNow's server-side resolution — the thing this feature depends on. The
+## *sys_id* is what the test compares and cleans up with, because the stored list holds
+## sys_ids and an email cannot be matched against them without a lookup the gateway does not
+## expose (see planning/post-comments.md, Spike attempt 2).
+_LOCAL_WATCHER_FIXTURE = Path(__file__).parent / "fixtures" / "local_watch_list.json"
+
+
+@pytest.fixture()
+def local_watcher() -> dict[str, str]:
+    """A real watcher's email and sys_id from an uncommitted local fixture, or skip."""
+    if not _LOCAL_WATCHER_FIXTURE.exists():
+        pytest.skip(f"no local watcher fixture at {_LOCAL_WATCHER_FIXTURE}; see the comment above it")
+    data = json.loads(_LOCAL_WATCHER_FIXTURE.read_text())
+    missing = [k for k in ("watcher_email", "watcher_sys_id") if not data.get(k)]
+    if missing:
+        pytest.skip(f"local watcher fixture is missing: {', '.join(missing)}")
+    return data
+
+
 @pytest.mark.integration()
+def test_add_watcher_appends_without_displacing_anyone(dev_instance_sn, local_watcher):
+    """Against a real ticket: the watcher is genuinely added and nobody already there is lost.
+
+    The mocked tests prove the method builds the right payload. Only this one proves that
+    ServiceNow accepts it, that it resolves an email address to the right user, and that the
+    read-modify-write survives a round trip.
+
+    **The precondition is the point.** If the watcher were already on the list, nothing would
+    be appended and every assertion here would hold vacuously — it would silently decay into
+    a test of idempotency. That is not hypothetical: without the cleanup below, the first run
+    would leave the watcher in place and every later run would be the degenerate one.
+
+    Adding a watcher sends no mail by itself, and Dev has notifications disabled in any case.
+    """
+    tickets = dev_instance_sn.get_tickets()
+    first_num = min([t.number for t in tickets])
+    my_tkt = [t for t in tickets if t.number == first_num].pop()
+
+    sys_id, email = local_watcher["watcher_sys_id"], local_watcher["watcher_email"]
+    was_watching = sys_id in {w["value"] for w in dev_instance_sn.get_watchers(my_tkt)}
+
+    ## Clear any leftover from an earlier run, so that the add below really is an addition.
+    before = {w["value"] for w in dev_instance_sn.remove_watcher(my_tkt, sys_id)}
+    assert sys_id not in before, "precondition failed: remove_watcher did not clear the watcher"
+
+    try:
+        after = {w["value"] for w in dev_instance_sn.add_watcher(my_tkt, email)}
+
+        ## Added: the list strictly grew, by exactly this person.
+        assert after - before == {sys_id}
+        ## Resolved: the email became the sys_id we expected, not some other account.
+        assert sys_id in after
+        ## Displaced nobody: everyone present beforehand is still present.
+        assert before <= after
+
+        ## Idempotent against a real instance, not only against the fake. Deliberately by
+        ## sys_id: a repeat add by *email* cannot be recognised as a no-op, because an
+        ## already-watching user and an unrecognised address both leave the list unchanged
+        ## and ServiceNow offers no way to tell them apart (see add_watcher's docstring).
+        assert {w["value"] for w in dev_instance_sn.add_watcher(my_tkt, sys_id)} == after
+    finally:
+        ## Leave the ticket as found, so the next run starts from a clean precondition.
+        dev_instance_sn.remove_watcher(my_tkt, sys_id)
+        if was_watching:
+            dev_instance_sn.add_watcher(my_tkt, sys_id)
+
+
+@pytest.mark.integration()
+@pytest.mark.usefixtures("_comments_enabled")
 def test_post_comment(dev_instance_sn):
     """Comments append to `comments` and leave `work_notes` untouched.
 
@@ -1352,7 +1993,7 @@ def test_post_comment(dev_instance_sn):
 @pytest.mark.integration()
 def test_get_tickets(dev_instance_sn):
     unassigned_tickets = dev_instance_sn.get_tickets()
-    all_tickets = dev_instance_sn.get_tickets(TicketState.all_open)
+    all_tickets = dev_instance_sn.get_tickets(TicketStateFilter.all_open)
 
     assert len(all_tickets) >= len(unassigned_tickets)
 
@@ -1361,7 +2002,7 @@ def test_get_tickets(dev_instance_sn):
 def test_change_assignee(dev_instance_sn):
     # Attempt to select one assigned and on unassigned ticket
     unassigned_tickets = dev_instance_sn.get_tickets()
-    all_tickets = dev_instance_sn.get_tickets(TicketState.all_open)
+    all_tickets = dev_instance_sn.get_tickets(TicketStateFilter.all_open)
 
     unassigned_sys_ids = {t.sys_id for t in unassigned_tickets}
     assigned_tickets = [t for t in all_tickets if t.sys_id not in unassigned_sys_ids]
@@ -1372,7 +2013,7 @@ def test_change_assignee(dev_instance_sn):
 
     unassigned_ticket = unassigned_tickets[0]
     # Get the assignee of the assigned ticket.
-    ## We explictly assume that this assignee is value, though it is not actually guaranteed by the ServiceNow API
+    ## We explicitly assume that this assignee is value, though it is not actually guaranteed by the ServiceNow API
     assignee_sys_id = dev_instance_sn.get_assignee(assigned_tickets[0])["value"]
 
     ## Assign the previously unassigned ticket
